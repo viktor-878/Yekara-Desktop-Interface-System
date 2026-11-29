@@ -17,7 +17,8 @@ LIB_SRC = \
 	$(SRC_DIR)/gzi.c \
 	$(SRC_DIR)/style.c \
 	$(SRC_DIR)/window.c \
-	$(SRC_DIR)/entry.c
+	$(SRC_DIR)/entry.c \
+	$(SRC_DIR)/color.c
 
 LIB_OBJ = $(LIB_SRC:.c=.o)
 

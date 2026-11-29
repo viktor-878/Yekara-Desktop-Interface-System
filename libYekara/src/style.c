@@ -1,3 +1,4 @@
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -9,6 +10,7 @@
 #include <Xm/XmAll.h>
 
 #include "yk/style.h"
+#include "yk/color.h"
 
 
 /* Ensure the layout tag macro is available for modern OpenMotif matching */
@@ -33,23 +35,12 @@ static Window YkRootWindow = None;
 /*
  * Whether the Create/Map/Configure/Destroy dispatchers have
  * already been installed.
- *
- * YkResourceSysInit() may legitimately be called more than
- * once (once per top-level shell the application creates),
- * but the dispatcher chain must only be installed once, or
- * each additional call would wrap the previous wrapper and
- * every event would be processed N times.
  */
 static int YkDispatchersInstalled = 0;
 
 
 /*
  * Original Xt event dispatchers.
- *
- * We replace the dispatchers for CreateNotify, MapNotify,
- * ConfigureNotify and DestroyNotify so libyk can observe
- * newly-created top-level windows and track their lifecycle,
- * while still allowing normal Xt processing to continue.
  */
 static XtEventDispatchProc YkOldCreateDispatcher = NULL;
 static XtEventDispatchProc YkOldMapDispatcher = NULL;
@@ -59,11 +50,6 @@ static XtEventDispatchProc YkOldDestroyDispatcher = NULL;
 
 /*
  * Cached global render table built from the current theme.
- *
- * Kept alive between reloads (rather than freed immediately
- * after YkReloadResources() runs) so that newly-discovered
- * transients can be styled with it as soon as they appear,
- * without needing a full reload to happen first.
  */
 static XmRenderTable YkGlobalRenderTable = NULL;
 
@@ -88,32 +74,18 @@ typedef struct {
 static YkTheme YkCurrentTheme;
 
 
+/*
+ * Active X11 color context.
+ *
+ * This is initialized from the actual visual, colormap and
+ * depth of the application shell.
+ */
+static YkColorContext YkColors;
+static int YkColorsInitialized = 0;
+
+
 /* ==========================================================
    Known-window set
-   ==========================================================
-
-   A window is "known" to libyk if it is either:
-
-     - a top-level shell explicitly handed to
-       YkResourceSysInit() by the application, or
-
-     - a transient dialog that libyk has already registered
-       as belonging to a known window.
-
-   WM_TRANSIENT_FOR is checked against this set rather than
-   against a single hardcoded application window, so that:
-
-     1) an application with more than one independent
-        top-level shell (e.g. a main window plus a separate
-        toolbox/palette shell) can register each of them, and
-
-     2) nested dialogs (a dialog spawned from another dialog)
-        are automatically recognized, since the first dialog
-        becomes a known window the moment it is registered.
-
-   This means no manual "this dialog belongs to libyk" call
-   is required anywhere in application code beyond the initial
-   YkResourceSysInit() per top-level shell.
    ========================================================== */
 
 typedef struct YkKnownWindow {
@@ -125,8 +97,7 @@ typedef struct YkKnownWindow {
 static YkKnownWindow *YkKnownWindows = NULL;
 
 
-static int YkIsKnownWindow(
-    Window window)
+static int YkIsKnownWindow(Window window)
 {
     YkKnownWindow *k;
 
@@ -143,8 +114,7 @@ static int YkIsKnownWindow(
 }
 
 
-static void YkAddKnownWindow(
-    Window window)
+static void YkAddKnownWindow(Window window)
 {
     YkKnownWindow *k;
 
@@ -167,8 +137,7 @@ static void YkAddKnownWindow(
 }
 
 
-static void YkRemoveKnownWindow(
-    Window window)
+static void YkRemoveKnownWindow(Window window)
 {
     YkKnownWindow **current;
     YkKnownWindow *dead;
@@ -214,8 +183,7 @@ static YkTransientInfo *YkTransients = NULL;
    Find registered transient
 ---------------------------------------------------------- */
 
-static YkTransientInfo *YkFindTransient(
-    Window window)
+static YkTransientInfo *YkFindTransient(Window window)
 {
     YkTransientInfo *info;
 
@@ -236,8 +204,7 @@ static YkTransientInfo *YkFindTransient(
    Remove registered transient
 ---------------------------------------------------------- */
 
-static void YkRemoveTransient(
-    Window window)
+static void YkRemoveTransient(Window window)
 {
     YkTransientInfo **current;
     YkTransientInfo *dead;
@@ -253,11 +220,6 @@ static void YkRemoveTransient(
 
             free(dead);
 
-            /*
-             * A destroyed transient is no longer a valid
-             * parent for anything, and its window ID may be
-             * reused by the X server later.
-             */
             YkRemoveKnownWindow(window);
 
             return;
@@ -278,10 +240,8 @@ static void YkRestoreTransientSize(
 {
     XWindowAttributes attr;
 
-
     if (!dpy || !info)
         return;
-
 
     if (!XGetWindowAttributes(
             dpy,
@@ -291,16 +251,11 @@ static void YkRestoreTransientSize(
         return;
     }
 
-
-    /*
-     * Only resize if the actual dimensions differ.
-     */
     if (attr.width == info->width &&
         attr.height == info->height)
     {
         return;
     }
-
 
     XResizeWindow(
         dpy,
@@ -321,31 +276,15 @@ static void YkHandleTransientConfigure(
 {
     YkTransientInfo *info;
 
-
-    info =
-        YkFindTransient(window);
-
+    info = YkFindTransient(window);
 
     if (!info)
         return;
 
-
-    /*
-     * Restore size.
-     *
-     * If the application (or Motif's own internal relayout)
-     * asked for a different size, libyk immediately restores
-     * the original size. Position is intentionally left alone:
-     * fvwm's own PositionPlacement Center / PlaceAgain Center
-     * rules own centering entirely now, so libyk no longer
-     * tries to move the window at all -- just keep it the size
-     * it started at.
-     */
     YkRestoreTransientSize(
         dpy,
         info
     );
-
 
     XFlush(dpy);
 }
@@ -353,8 +292,67 @@ static void YkHandleTransientConfigure(
 
 /* ==========================================================
    Color helpers
-========================================================== */
+   ========================================================== */
 
+/*
+ * Initialize visual-aware color handling using the actual
+ * top-level window attributes.
+ */
+static int YkInitColorContext(Widget widget)
+{
+    XWindowAttributes attr;
+    Display *dpy;
+
+    if (!widget)
+        return 0;
+
+    if (!XtIsRealized(widget))
+        return 0;
+
+    dpy = XtDisplay(widget);
+
+    if (!XGetWindowAttributes(
+            dpy,
+            XtWindow(widget),
+            &attr))
+    {
+        printf(
+            "[Yk] failed to obtain window attributes\n"
+        );
+
+        return 0;
+    }
+
+    if (!YkColorInit(
+            &YkColors,
+            dpy,
+            attr.visual,
+            attr.colormap,
+            attr.depth))
+    {
+        printf(
+            "[Yk] failed to initialize color context\n"
+        );
+
+        return 0;
+    }
+
+    YkColorsInitialized = 1;
+
+    printf(
+        "[Yk] color context initialized: "
+        "depth=%d visual=%d\n",
+        attr.depth,
+        attr.visual->class
+    );
+
+    return 1;
+}
+
+
+/*
+ * Query RGB components from an actual X11 pixel.
+ */
 static void YkQueryRGB(
     Display *dpy,
     Pixel p,
@@ -364,76 +362,127 @@ static void YkQueryRGB(
 {
     XColor c;
 
+    (void)dpy;
 
-    c.pixel =
-        p;
+    if (!YkColorsInitialized) {
+        *r = 0;
+        *g = 0;
+        *b = 0;
+        return;
+    }
 
+    if (!YkColorQuery(
+            &YkColors,
+            p,
+            &c))
+    {
+        *r = 0;
+        *g = 0;
+        *b = 0;
+        return;
+    }
 
-    XQueryColor(
-        dpy,
-        DefaultColormap(
-            dpy,
-            DefaultScreen(dpy)
-        ),
-        &c
-    );
-
-
-    *r =
-        c.red >> 8;
-
-    *g =
-        c.green >> 8;
-
-    *b =
-        c.blue >> 8;
+    *r = c.red >> 8;
+    *g = c.green >> 8;
+    *b = c.blue >> 8;
 }
 
 
+/*
+ * Parse and allocate an X11 color.
+ */
+static Pixel YkAllocColorName(
+    Display *dpy,
+    const char *name)
+{
+    XColor color;
+
+    if (!YkColorsInitialized)
+        return BlackPixel(dpy, DefaultScreen(dpy));
+
+    if (!YkColorParseAllocate(
+            &YkColors,
+            name,
+            &color))
+    {
+        printf(
+            "[Yk] warning: failed to allocate color '%s'\n",
+            name
+        );
+
+        /*
+         * Attempt a valid black allocation in the same
+         * visual and colormap.
+         */
+        if (YkColorParseAllocate(
+                &YkColors,
+                "black",
+                &color))
+        {
+            return color.pixel;
+        }
+
+        return 0;
+    }
+
+    return color.pixel;
+}
+
+
+/*
+ * Allocate a color from 8-bit RGB components.
+ */
 static Pixel YkAllocRGB(
     Display *dpy,
     int r,
     int g,
     int b)
 {
-    XColor c;
+    XColor color;
 
-    Colormap cmap;
+    (void)dpy;
 
+    if (!YkColorsInitialized)
+        return 0;
 
-    cmap =
-        DefaultColormap(
-            dpy,
-            DefaultScreen(dpy)
+    if (r < 0) r = 0;
+    if (r > 255) r = 255;
+
+    if (g < 0) g = 0;
+    if (g > 255) g = 255;
+
+    if (b < 0) b = 0;
+    if (b > 255) b = 255;
+
+    memset(&color, 0, sizeof(color));
+
+    color.red   = (unsigned short)(r * 257);
+    color.green = (unsigned short)(g * 257);
+    color.blue  = (unsigned short)(b * 257);
+
+    color.flags =
+        DoRed |
+        DoGreen |
+        DoBlue;
+
+    if (!YkColorAllocate(
+            &YkColors,
+            &color))
+    {
+        printf(
+            "[Yk] warning: RGB allocation failed\n"
         );
 
-
-    c.red =
-        r << 8;
-
-    c.green =
-        g << 8;
-
-    c.blue =
-        b << 8;
-
-
-    if (XAllocColor(
-            dpy,
-            cmap,
-            &c))
-    {
-        return c.pixel;
+        return 0;
     }
 
-
-    return BlackPixel(
-        dpy,
-        DefaultScreen(dpy)
-    );
+    return color.pixel;
 }
 
 
+/*
+ * Calculate highlight and shadow pixels.
+ */
 static void YkComputeBevels(
     Display *dpy,
     Pixel bg,
@@ -454,7 +503,6 @@ static void YkComputeBevels(
 
     int brightness;
 
-
     YkQueryRGB(
         dpy,
         bg,
@@ -463,42 +511,25 @@ static void YkComputeBevels(
         &b
     );
 
-
     brightness =
         (r * 299 +
          g * 587 +
          b * 114) / 10000;
 
-
     if (brightness >= 85) {
 
-        hr =
-            r * 0.80;
+        hr = r * 0.80;
+        hg = g * 0.80;
+        hb = b * 0.80;
 
-        hg =
-            g * 0.80;
-
-        hb =
-            b * 0.80;
-
-
-        sr =
-            r * 0.60;
-
-        sg =
-            g * 0.60;
-
-        sb =
-            b * 0.60;
+        sr = r * 0.60;
+        sg = g * 0.60;
+        sb = b * 0.60;
     }
     else {
 
-        float highlight_strength =
-            0.59;
-
-        float shadow_strength =
-            0.4375;
-
+        float highlight_strength = 0.59;
+        float shadow_strength = 0.4375;
 
         hr =
             r +
@@ -515,7 +546,6 @@ static void YkComputeBevels(
             (255 - b) *
             highlight_strength;
 
-
         sr =
             r *
             (1 - shadow_strength);
@@ -529,23 +559,19 @@ static void YkComputeBevels(
             (1 - shadow_strength);
     }
 
+    *hi = YkAllocRGB(
+        dpy,
+        hr,
+        hg,
+        hb
+    );
 
-    *hi =
-        YkAllocRGB(
-            dpy,
-            hr,
-            hg,
-            hb
-        );
-
-
-    *sh =
-        YkAllocRGB(
-            dpy,
-            sr,
-            sg,
-            sb
-        );
+    *sh = YkAllocRGB(
+        dpy,
+        sr,
+        sg,
+        sb
+    );
 }
 
 
@@ -553,7 +579,7 @@ static void YkComputeBevels(
    XRDB loader
    ========================================================== */
 
-static XrmDatabase YkGetResourceDatabase()
+static XrmDatabase YkGetResourceDatabase(void)
 {
     FILE *fp;
 
@@ -561,13 +587,10 @@ static XrmDatabase YkGetResourceDatabase()
 
     size_t len;
 
-
-    fp =
-        popen(
-            "xrdb -query",
-            "r"
-        );
-
+    fp = popen(
+        "xrdb -query",
+        "r"
+    );
 
     if (!fp) {
         printf(
@@ -577,35 +600,26 @@ static XrmDatabase YkGetResourceDatabase()
         return NULL;
     }
 
+    len = fread(
+        buffer,
+        1,
+        sizeof(buffer) - 1,
+        fp
+    );
 
-    len =
-        fread(
-            buffer,
-            1,
-            sizeof(buffer) - 1,
-            fp
-        );
-
-
-    buffer[len] =
-        '\0';
-
+    buffer[len] = '\0';
 
     pclose(fp);
 
-
-    return XrmGetStringDatabase(
-        buffer
-    );
+    return XrmGetStringDatabase(buffer);
 }
 
 
 /* ==========================================================
    Theme building
-========================================================== */
+   ========================================================== */
 
-static YkTheme YkBuildTheme(
-    Display *dpy)
+static YkTheme YkBuildTheme(Display *dpy)
 {
     XrmDatabase db;
 
@@ -615,22 +629,21 @@ static YkTheme YkBuildTheme(
 
     YkTheme t;
 
-
     memset(
         &t,
         0,
         sizeof(t)
     );
 
-
-    db =
-        YkGetResourceDatabase();
-
+    db = YkGetResourceDatabase();
 
     if (!db)
         return t;
 
 
+    /*
+     * Background
+     */
     if (XrmGetResource(
             db,
             "*background",
@@ -638,23 +651,22 @@ static YkTheme YkBuildTheme(
             &type,
             &value))
     {
-        if (sscanf(
-                value.addr,
-                "#%lx",
-                &t.background) != 1)
-        {
-            printf(
-                "[Yk] warning: could not parse "
-                "background '%s' as #rrggbb, "
-                "falling back to black\n",
-                value.addr
-            );
-
-            t.background = 0;
-        }
+        t.background = YkAllocColorName(
+            dpy,
+            value.addr
+        );
+    }
+    else {
+        t.background = YkAllocColorName(
+            dpy,
+            "white"
+        );
     }
 
 
+    /*
+     * Foreground
+     */
     if (XrmGetResource(
             db,
             "*foreground",
@@ -662,23 +674,22 @@ static YkTheme YkBuildTheme(
             &type,
             &value))
     {
-        if (sscanf(
-                value.addr,
-                "#%lx",
-                &t.foreground) != 1)
-        {
-            printf(
-                "[Yk] warning: could not parse "
-                "foreground '%s' as #rrggbb, "
-                "falling back to black\n",
-                value.addr
-            );
-
-            t.foreground = 0;
-        }
+        t.foreground = YkAllocColorName(
+            dpy,
+            value.addr
+        );
+    }
+    else {
+        t.foreground = YkAllocColorName(
+            dpy,
+            "black"
+        );
     }
 
 
+    /*
+     * Font
+     */
     if (XrmGetResource(
             db,
             "Yekara*Font",
@@ -691,20 +702,15 @@ static YkTheme YkBuildTheme(
 
         char *comma;
 
-
-        comma =
-            strchr(
-                value.addr,
-                ','
-            );
-
+        comma = strchr(
+            value.addr,
+            ','
+        );
 
         if (comma) {
 
             size_t len =
-                comma -
-                value.addr;
-
+                comma - value.addr;
 
             if (len < sizeof(name)) {
 
@@ -714,15 +720,10 @@ static YkTheme YkBuildTheme(
                     len
                 );
 
-
-                name[len] =
-                    '\0';
-
+                name[len] = '\0';
 
                 {
-                    int end =
-                        (int)len - 1;
-
+                    int end = (int)len - 1;
 
                     while (
                         end >= 0 &&
@@ -731,27 +732,19 @@ static YkTheme YkBuildTheme(
                             name[end] == '\t'
                         ))
                     {
-                        name[end] =
-                            '\0';
-
+                        name[end] = '\0';
                         end--;
                     }
                 }
 
-
                 strncpy(
                     t.font_family,
                     name,
-                    sizeof(
-                        t.font_family
-                    ) - 1
+                    sizeof(t.font_family) - 1
                 );
 
-
                 {
-                    char *ptr =
-                        comma + 1;
-
+                    char *ptr = comma + 1;
 
                     while (
                         *ptr == ' ' ||
@@ -760,21 +753,13 @@ static YkTheme YkBuildTheme(
                         ptr++;
                     }
 
-
                     strncpy(
                         size_str,
                         ptr,
-                        sizeof(
-                            size_str
-                        ) - 1
+                        sizeof(size_str) - 1
                     );
 
-
-                    t.font_size =
-                        atoi(
-                            size_str
-                        );
-
+                    t.font_size = atoi(size_str);
 
                     if (t.font_size <= 0)
                         t.font_size = 12;
@@ -798,6 +783,9 @@ static YkTheme YkBuildTheme(
     }
 
 
+    /*
+     * Calculate bevel colors using allocated pixels.
+     */
     YkComputeBevels(
         dpy,
         t.background,
@@ -806,14 +794,9 @@ static YkTheme YkBuildTheme(
     );
 
 
-    t.valid =
-        1;
+    t.valid = 1;
 
-
-    XrmDestroyDatabase(
-        db
-    );
-
+    XrmDestroyDatabase(db);
 
     return t;
 }
@@ -821,7 +804,7 @@ static YkTheme YkBuildTheme(
 
 /* ==========================================================
    Apply Color + Font Theme recursively
-========================================================== */
+   ========================================================== */
 
 static void YkApplyColorsRecursive(
     Widget w,
@@ -835,9 +818,7 @@ static void YkApplyColorsRecursive(
         return;
     }
 
-
     XtPointer user_data = NULL;
-
 
     XtVaGetValues(
         w,
@@ -846,11 +827,8 @@ static void YkApplyColorsRecursive(
         NULL
     );
 
+    if (user_data != YK_SKIP_THEME_FLAG) {
 
-    if (
-        user_data !=
-        YK_SKIP_THEME_FLAG)
-    {
         XtVaSetValues(
             w,
 
@@ -900,7 +878,6 @@ static void YkApplyColorsRecursive(
             NULL
         );
 
-
         if (
             XtIsSubclass(
                 w,
@@ -912,9 +889,7 @@ static void YkApplyColorsRecursive(
                 xmLabelGadgetClass
             ))
         {
-            XmString current =
-                NULL;
-
+            XmString current = NULL;
 
             XtVaGetValues(
                 w,
@@ -922,7 +897,6 @@ static void YkApplyColorsRecursive(
                 &current,
                 NULL
             );
-
 
             if (current) {
 
@@ -933,13 +907,9 @@ static void YkApplyColorsRecursive(
                     NULL
                 );
 
-
-                XmStringFree(
-                    current
-                );
+                XmStringFree(current);
             }
         }
-
 
         else if (
             XtIsSubclass(
@@ -959,10 +929,7 @@ static void YkApplyColorsRecursive(
                 NULL
             );
 
-
-            char *current_txt =
-                NULL;
-
+            char *current_txt = NULL;
 
             XtVaGetValues(
                 w,
@@ -970,7 +937,6 @@ static void YkApplyColorsRecursive(
                 &current_txt,
                 NULL
             );
-
 
             if (current_txt) {
 
@@ -981,13 +947,9 @@ static void YkApplyColorsRecursive(
                     NULL
                 );
 
-
-                XtFree(
-                    current_txt
-                );
+                XtFree(current_txt);
             }
         }
-
 
 #ifdef YK_DEBUG_RENDERTABLE
         printf(
@@ -1006,7 +968,6 @@ static void YkApplyColorsRecursive(
         Cardinal count;
         Cardinal i;
 
-
         XtVaGetValues(
             w,
             XmNchildren,
@@ -1015,7 +976,6 @@ static void YkApplyColorsRecursive(
             &count,
             NULL
         );
-
 
         for (
             i = 0;
@@ -1042,9 +1002,7 @@ static void YkApplyColorsRecursive(
             xmCascadeButtonGadgetClass
         ))
     {
-        Widget submenu =
-            NULL;
-
+        Widget submenu = NULL;
 
         XtVaGetValues(
             w,
@@ -1052,7 +1010,6 @@ static void YkApplyColorsRecursive(
             &submenu,
             NULL
         );
-
 
         if (submenu) {
 
@@ -1067,16 +1024,7 @@ static void YkApplyColorsRecursive(
 
 
 /* ----------------------------------------------------------
-   Apply the current theme to a single (possibly newly
-   discovered) top-level X window, if Xt already has a Widget
-   for it.
-
-   At CreateNotify time Xt frequently hasn't finished building
-   its widget tree for a brand-new shell yet, so
-   XtWindowToWidget() can legitimately return NULL even though
-   the X window already exists. Callers are expected to retry
-   at the next observation point (MapNotify) rather than treat
-   a NULL result here as an error.
+   Apply the current theme to a single top-level X window.
 ---------------------------------------------------------- */
 
 static void YkApplyThemeToWindow(
@@ -1085,24 +1033,19 @@ static void YkApplyThemeToWindow(
 {
     Widget widget;
 
-
     if (!dpy || window == None)
         return;
 
     if (!YkCurrentTheme.valid)
         return;
 
-
-    widget =
-        XtWindowToWidget(
-            dpy,
-            window
-        );
-
+    widget = XtWindowToWidget(
+        dpy,
+        window
+    );
 
     if (!widget)
         return;
-
 
     YkApplyColorsRecursive(
         widget,
@@ -1110,10 +1053,7 @@ static void YkApplyThemeToWindow(
         YkGlobalRenderTable
     );
 
-
-    XmUpdateDisplay(
-        widget
-    );
+    XmUpdateDisplay(widget);
 }
 
 
@@ -1130,7 +1070,6 @@ static void YkRegisterTransient(
 
     YkTransientInfo *info;
 
-
     if (!dpy ||
         window == None ||
         parent == None)
@@ -1138,24 +1077,12 @@ static void YkRegisterTransient(
         return;
     }
 
-
-    /*
-     * Ignore the application itself.
-     */
     if (window == parent)
         return;
 
-
-    /*
-     * Don't register twice.
-     */
     if (YkFindTransient(window))
         return;
 
-
-    /*
-     * Obtain its current geometry.
-     */
     if (!XGetWindowAttributes(
             dpy,
             window,
@@ -1164,94 +1091,38 @@ static void YkRegisterTransient(
         return;
     }
 
-
-    /*
-     * Ignore windows that aren't top-level children of
-     * the root.
-     *
-     * Motif dialog shells are normally in this category.
-     */
     if (attr.root != YkRootWindow)
         return;
 
-
-    info =
-        calloc(
-            1,
-            sizeof(YkTransientInfo)
-        );
-
+    info = calloc(
+        1,
+        sizeof(YkTransientInfo)
+    );
 
     if (!info)
         return;
 
+    info->window = window;
+    info->parent = parent;
 
-    info->window =
-        window;
+    info->width = attr.width;
+    info->height = attr.height;
 
-    info->parent =
-        parent;
+    info->next = YkTransients;
+    YkTransients = info;
 
-    info->width =
-        attr.width;
+    YkAddKnownWindow(window);
 
-    info->height =
-        attr.height;
-
-
-    /*
-     * Add to registry.
-     */
-    info->next =
-        YkTransients;
-
-    YkTransients =
-        info;
-
-
-    /*
-     * This transient is now itself a valid parent for further
-     * nested dialogs (a dialog spawned from a dialog), and its
-     * WM_TRANSIENT_FOR will be checked against this set.
-     */
-    YkAddKnownWindow(
-        window
-    );
-
-
-    /*
-     * Select geometry events on the actual transient.
-     *
-     * StructureNotifyMask is local to this window, so it
-     * does not interfere with the rest of the application.
-     */
     XSelectInput(
         dpy,
         window,
         StructureNotifyMask
     );
 
-
-    /*
-     * Placement is intentionally left to fvwm now (see
-     * FE-TransientRules' WindowStyle PositionPlacement Center /
-     * PlaceAgain Center, applied on add_window). libyk no
-     * longer moves transients itself -- ConfigureNotify
-     * handling below only restores size, never position.
-     */
-
-
-    /*
-     * Apply the current theme immediately, if Xt already has
-     * a Widget for this window. If not (still under
-     * construction), YkCheckWindowForTransient() will retry
-     * this at the next observation point (MapNotify).
-     */
     YkApplyThemeToWindow(
         dpy,
         window
     );
-
 
     XFlush(dpy);
 }
@@ -1278,37 +1149,19 @@ static void YkCheckWindowForTransient(
 
     Window parent;
 
-
-    if (!dpy ||
-        window == None)
-    {
+    if (!dpy || window == None)
         return;
-    }
 
-
-    /*
-     * Never re-register a window that's already known to us
-     * (a top-level shell, or a transient we've already seen)
-     * as though it were a fresh transient of itself.
-     */
     if (YkIsKnownWindow(window))
         return;
 
-
-    /*
-     * WM_TRANSIENT_FOR identifies the logical owner of a
-     * top-level transient window.
-     */
-    transient_atom =
-        XInternAtom(
-            dpy,
-            "WM_TRANSIENT_FOR",
-            False
-        );
-
+    transient_atom = XInternAtom(
+        dpy,
+        "WM_TRANSIENT_FOR",
+        False
+    );
 
     data = NULL;
-
 
     if (XGetWindowProperty(
             dpy,
@@ -1327,10 +1180,8 @@ static void YkCheckWindowForTransient(
         return;
     }
 
-
     if (!data)
         return;
-
 
     if (actual_type != XA_WINDOW ||
         actual_format != 32 ||
@@ -1340,23 +1191,12 @@ static void YkCheckWindowForTransient(
         return;
     }
 
-
-    parent =
-        *(Window *)data;
-
+    parent = *(Window *)data;
 
     XFree(data);
 
-
-    /*
-     * Only handle transients belonging to a window libyk
-     * already knows about -- a registered top-level shell, or
-     * a transient dialog of one (which makes nested dialogs
-     * work automatically, with no manual registration call).
-     */
     if (!YkIsKnownWindow(parent))
         return;
-
 
     YkRegisterTransient(
         dpy,
@@ -1364,14 +1204,6 @@ static void YkCheckWindowForTransient(
         parent
     );
 
-
-    /*
-     * Try to style it now too. If YkRegisterTransient() just
-     * ran, this is a harmless repeat of what it already tried;
-     * if the Widget wasn't ready at CreateNotify time and this
-     * call is happening from MapNotify, this is the retry that
-     * actually gets it styled.
-     */
     YkApplyThemeToWindow(
         dpy,
         window
@@ -1383,11 +1215,9 @@ static void YkCheckWindowForTransient(
    Root CreateNotify observer
 ---------------------------------------------------------- */
 
-static void YkObserveCreateNotify(
-    XEvent *event)
+static void YkObserveCreateNotify(XEvent *event)
 {
     Display *dpy;
-
 
     if (!event ||
         event->type != CreateNotify)
@@ -1395,26 +1225,11 @@ static void YkObserveCreateNotify(
         return;
     }
 
-
-    if (event->xcreatewindow.parent !=
-        YkRootWindow)
-    {
+    if (event->xcreatewindow.parent != YkRootWindow)
         return;
-    }
 
+    dpy = event->xcreatewindow.display;
 
-    dpy =
-        event->xcreatewindow.display;
-
-
-    /*
-     * The WM_TRANSIENT_FOR property may not exist yet at
-     * CreateNotify time because Motif may set it immediately
-     * afterward.
-     *
-     * Therefore this is only an early opportunity to inspect
-     * the window.
-     */
     YkCheckWindowForTransient(
         dpy,
         event->xcreatewindow.window
@@ -1426,11 +1241,9 @@ static void YkObserveCreateNotify(
    Root MapNotify observer
 ---------------------------------------------------------- */
 
-static void YkObserveMapNotify(
-    XEvent *event)
+static void YkObserveMapNotify(XEvent *event)
 {
     Display *dpy;
-
 
     if (!event ||
         event->type != MapNotify)
@@ -1438,17 +1251,7 @@ static void YkObserveMapNotify(
         return;
     }
 
-
-    /*
-     * MapNotify is the important second chance.
-     *
-     * By this point Motif has normally finished constructing
-     * the dialog shell and WM_TRANSIENT_FOR is available, and
-     * Xt has normally finished building the Widget for it too.
-     */
-    dpy =
-        event->xmap.display;
-
+    dpy = event->xmap.display;
 
     YkCheckWindowForTransient(
         dpy,
@@ -1461,29 +1264,14 @@ static void YkObserveMapNotify(
    CreateNotify Xt dispatcher
 ---------------------------------------------------------- */
 
-static Boolean YkCreateDispatcher(
-    XEvent *event)
+static Boolean YkCreateDispatcher(XEvent *event)
 {
     Boolean result = False;
 
+    YkObserveCreateNotify(event);
 
-    /*
-     * Observe the event ourselves.
-     */
-    YkObserveCreateNotify(
-        event
-    );
-
-
-    /*
-     * Let the original Xt dispatcher continue handling it.
-     */
     if (YkOldCreateDispatcher)
-        result =
-            YkOldCreateDispatcher(
-                event
-            );
-
+        result = YkOldCreateDispatcher(event);
 
     return result;
 }
@@ -1498,21 +1286,19 @@ static Boolean YkMapDispatcher(XEvent *event)
     Boolean result = False;
 
     if (event && event->type == MapNotify) {
+
         Window window = event->xmap.window;
         Display *dpy = event->xmap.display;
 
-        /* Discover and style newly mapped transients. */
         YkObserveMapNotify(event);
 
-        /*
-         * Apply the cached theme to registered application
-         * shells after their widget trees have been built.
-         *
-         * Transients are handled by YkObserveMapNotify().
-         */
         if (YkIsKnownWindow(window) &&
-            !YkFindTransient(window)) {
-            YkApplyThemeToWindow(dpy, window);
+            !YkFindTransient(window))
+        {
+            YkApplyThemeToWindow(
+                dpy,
+                window
+            );
         }
     }
 
@@ -1525,20 +1311,11 @@ static Boolean YkMapDispatcher(XEvent *event)
 
 /* ----------------------------------------------------------
    ConfigureNotify Xt dispatcher
-
-   Drives dialog recentering / size restoration whenever a
-   registered transient's geometry changes. Previously this
-   was only wired up through an XtEventHandler that was never
-   actually attached to anything (dead code) -- routed through
-   XtSetEventDispatcher() instead, the same mechanism already
-   used for CreateNotify/MapNotify above, so it actually fires.
 ---------------------------------------------------------- */
 
-static Boolean YkConfigureDispatcher(
-    XEvent *event)
+static Boolean YkConfigureDispatcher(XEvent *event)
 {
     Boolean result = False;
-
 
     if (event &&
         event->type == ConfigureNotify)
@@ -1549,13 +1326,8 @@ static Boolean YkConfigureDispatcher(
         );
     }
 
-
     if (YkOldConfigureDispatcher)
-        result =
-            YkOldConfigureDispatcher(
-                event
-            );
-
+        result = YkOldConfigureDispatcher(event);
 
     return result;
 }
@@ -1563,18 +1335,11 @@ static Boolean YkConfigureDispatcher(
 
 /* ----------------------------------------------------------
    DestroyNotify Xt dispatcher
-
-   Cleans up transient/known-window bookkeeping when a
-   registered dialog goes away, so its window ID can't be
-   mistaken for a live transient (or a valid transient parent)
-   if the X server later reuses it.
 ---------------------------------------------------------- */
 
-static Boolean YkDestroyDispatcher(
-    XEvent *event)
+static Boolean YkDestroyDispatcher(XEvent *event)
 {
     Boolean result = False;
-
 
     if (event &&
         event->type == DestroyNotify)
@@ -1584,13 +1349,8 @@ static Boolean YkDestroyDispatcher(
         );
     }
 
-
     if (YkOldDestroyDispatcher)
-        result =
-            YkOldDestroyDispatcher(
-                event
-            );
-
+        result = YkOldDestroyDispatcher(event);
 
     return result;
 }
@@ -1598,41 +1358,43 @@ static Boolean YkDestroyDispatcher(
 
 /* ==========================================================
    Reload resources
-========================================================== */
+   ========================================================== */
 
-void YkReloadResources(
-    Widget winTopLevel)
+void YkReloadResources(Widget winTopLevel)
 {
     Display *dpy;
 
-    XmRenderTable global_table =
-        NULL;
-
+    XmRenderTable global_table = NULL;
 
     if (!winTopLevel)
         return;
 
+    dpy = XtDisplay(winTopLevel);
 
-    dpy =
-        XtDisplay(
-            winTopLevel
+
+    /*
+     * Initialize visual-aware color handling before
+     * building the theme.
+     */
+    if (!YkInitColorContext(winTopLevel)) {
+
+        printf(
+            "[Yk] resource reload aborted: "
+            "color initialization failed\n"
         );
 
-
-    YkCurrentTheme =
-        YkBuildTheme(
-            dpy
-        );
+        return;
+    }
 
 
-    if (
-        YkCurrentTheme.font_family[0]
-        != '\0')
-    {
+    YkCurrentTheme = YkBuildTheme(dpy);
+
+
+    if (YkCurrentTheme.font_family[0] != '\0') {
+
         Arg args[6];
 
         int n = 0;
-
 
         XtSetArg(
             args[n],
@@ -1642,7 +1404,6 @@ void YkReloadResources(
 
         n++;
 
-
         XtSetArg(
             args[n],
             XmNfontName,
@@ -1650,7 +1411,6 @@ void YkReloadResources(
         );
 
         n++;
-
 
         XtSetArg(
             args[n],
@@ -1660,7 +1420,6 @@ void YkReloadResources(
 
         n++;
 
-
         XtSetArg(
             args[n],
             XmNfontSize,
@@ -1668,7 +1427,6 @@ void YkReloadResources(
         );
 
         n++;
-
 
         XtSetArg(
             args[n],
@@ -1687,7 +1445,6 @@ void YkReloadResources(
                 n
             );
 
-
         XmRendition rendLocale =
             XmRenditionCreate(
                 winTopLevel,
@@ -1697,15 +1454,12 @@ void YkReloadResources(
             );
 
 
-        if (
-            rendDefault &&
-            rendLocale)
-        {
+        if (rendDefault && rendLocale) {
+
             XmRendition rends[2] = {
                 rendDefault,
                 rendLocale
             };
-
 
             global_table =
                 XmRenderTableAddRenditions(
@@ -1715,16 +1469,8 @@ void YkReloadResources(
                     XmMERGE_REPLACE
                 );
 
-
-            XmRenditionFree(
-                rendDefault
-            );
-
-
-            XmRenditionFree(
-                rendLocale
-            );
-
+            XmRenditionFree(rendDefault);
+            XmRenditionFree(rendLocale);
 
             if (!global_table) {
                 printf(
@@ -1739,7 +1485,6 @@ void YkReloadResources(
                 "[Yk] warning: "
                 "XmRenditionCreate failed "
                 "for family '%s', size %d\n",
-
                 YkCurrentTheme.font_family,
                 YkCurrentTheme.font_size
             );
@@ -1755,32 +1500,22 @@ void YkReloadResources(
 
 
     /*
-     * Cache the render table (rather than freeing it here)
-     * so that transients discovered later -- via
-     * YkApplyThemeToWindow() -- can be styled with the same
-     * table without needing another full reload to happen
-     * first. The previous cached table is now safe to free,
-     * since YkApplyColorsRecursive() above has already moved
-     * every currently-known widget over to the new one.
+     * Cache the render table so newly discovered transients
+     * can use it.
      */
     if (YkGlobalRenderTable)
-        XmRenderTableFree(
-            YkGlobalRenderTable
-        );
+        XmRenderTableFree(YkGlobalRenderTable);
 
-    YkGlobalRenderTable =
-        global_table;
+    YkGlobalRenderTable = global_table;
 
 
-    XmUpdateDisplay(
-        winTopLevel
-    );
+    XmUpdateDisplay(winTopLevel);
 }
 
 
 /* ==========================================================
    Resource IPC handler
-========================================================== */
+   ========================================================== */
 
 void YkPropertyHandler(
     Widget w,
@@ -1790,29 +1525,18 @@ void YkPropertyHandler(
 {
     Widget targetWidget;
 
-
     (void)client_data;
 
+    *cont = True;
 
-    *cont =
-        True;
-
-
-    /*
-     * This handler is deliberately ONLY responsible for
-     * resource reload messages.
-     */
     if (
         event->type == ClientMessage &&
-        event->xclient.message_type ==
-            YkResourceAtom)
+        event->xclient.message_type == YkResourceAtom)
     {
-        targetWidget =
-            XtWindowToWidget(
-                event->xclient.display,
-                event->xclient.window
-            );
-
+        targetWidget = XtWindowToWidget(
+            event->xclient.display,
+            event->xclient.window
+        );
 
         YkReloadResources(
             targetWidget ?
@@ -1825,17 +1549,9 @@ void YkPropertyHandler(
 
 /* ==========================================================
    Resource system initialization
-
-   May be called once per top-level shell the application
-   creates (a main window, a separate toolbox/palette shell,
-   etc). Each call registers that shell as a known window;
-   the dispatcher chain itself is only installed the first
-   time this function runs, so repeat calls don't stack
-   duplicate wrappers around each other.
    ========================================================== */
 
-void YkResourceSysInit(
-    Widget winTopLevel)
+void YkResourceSysInit(Widget winTopLevel)
 {
     Display *dpy;
 
@@ -1843,15 +1559,10 @@ void YkResourceSysInit(
 
     Window appWindow;
 
-
     if (!winTopLevel)
         return;
 
-
-    dpy =
-        XtDisplay(
-            winTopLevel
-        );
+    dpy = XtDisplay(winTopLevel);
 
 
     /*
@@ -1859,16 +1570,9 @@ void YkResourceSysInit(
      * X window is needed as the WM_TRANSIENT_FOR target.
      */
     if (!XtIsRealized(winTopLevel))
-        XtRealizeWidget(
-            winTopLevel
-        );
+        XtRealizeWidget(winTopLevel);
 
-
-    appWindow =
-        XtWindow(
-            winTopLevel
-        );
-
+    appWindow = XtWindow(winTopLevel);
 
     if (appWindow == None) {
 
@@ -1879,34 +1583,25 @@ void YkResourceSysInit(
         return;
     }
 
-
-    YkAddKnownWindow(
-        appWindow
-    );
+    YkAddKnownWindow(appWindow);
 
 
     /*
      * Resource reload atom.
      */
-    YkResourceAtom =
-        XInternAtom(
-            dpy,
-            "_YK_RESOURCE_SYSTEM",
-            False
-        );
+    YkResourceAtom = XInternAtom(
+        dpy,
+        "_YK_RESOURCE_SYSTEM",
+        False
+    );
 
 
     /*
      * Find root.
      */
-    root =
-        DefaultRootWindow(
-            dpy
-        );
+    root = DefaultRootWindow(dpy);
 
-
-    YkRootWindow =
-        root;
+    YkRootWindow = root;
 
 
     /*
@@ -1922,16 +1617,7 @@ void YkResourceSysInit(
 
 
     /*
-     * Ask the X server to tell this client when top-level
-     * children of the root are created, mapped, or destroyed.
-     *
-     * IMPORTANT:
-     *
-     * This is SubstructureNotifyMask, NOT
-     * SubstructureRedirectMask.
-     *
-     * We are observing the window hierarchy, not acting as
-     * the window manager.
+     * Observe root window hierarchy changes.
      */
     XSelectInput(
         dpy,
@@ -1941,15 +1627,7 @@ void YkResourceSysInit(
 
 
     /*
-     * Install our event observers.
-     *
-     * XtSetEventDispatcher() lets us observe these events
-     * without manually pulling events out of Xt's queue.
-     *
-     * Only done once: a second (or third...) call to
-     * YkResourceSysInit(), for an additional top-level shell,
-     * must not wrap another layer of dispatcher around the
-     * ones already installed.
+     * Install event observers only once.
      */
     if (!YkDispatchersInstalled) {
 
@@ -1960,14 +1638,12 @@ void YkResourceSysInit(
                 YkCreateDispatcher
             );
 
-
         YkOldMapDispatcher =
             XtSetEventDispatcher(
                 dpy,
                 MapNotify,
                 YkMapDispatcher
             );
-
 
         YkOldConfigureDispatcher =
             XtSetEventDispatcher(
@@ -1976,7 +1652,6 @@ void YkResourceSysInit(
                 YkConfigureDispatcher
             );
 
-
         YkOldDestroyDispatcher =
             XtSetEventDispatcher(
                 dpy,
@@ -1984,26 +1659,18 @@ void YkResourceSysInit(
                 YkDestroyDispatcher
             );
 
-
-        YkDispatchersInstalled =
-            1;
+        YkDispatchersInstalled = 1;
     }
 
-    /*
-     * Flush the setup.
-     */
-    XFlush(
-        dpy
-    );
+    XFlush(dpy);
 }
 
 
 /* ==========================================================
    Send resource reload event
-========================================================== */
+   ========================================================== */
 
-void YkSendReloadEvent(
-    Display *display)
+void YkSendReloadEvent(Display *display)
 {
     XClientMessageEvent ev;
 
@@ -2012,16 +1679,12 @@ void YkSendReloadEvent(
     Window root_return;
     Window parent_return;
 
-    Window *children =
-        NULL;
+    Window *children = NULL;
 
-    unsigned int num_children =
-        0;
-
+    unsigned int num_children = 0;
 
     if (!display)
         return;
-
 
     memset(
         &ev,
@@ -2029,28 +1692,15 @@ void YkSendReloadEvent(
         sizeof(ev)
     );
 
+    root = DefaultRootWindow(display);
 
-    root =
-        DefaultRootWindow(
-            display
-        );
-
-
-    ev.type =
-        ClientMessage;
-
-    ev.display =
-        display;
-
-    ev.message_type =
-        YkResourceAtom;
-
-    ev.format =
-        32;
+    ev.type = ClientMessage;
+    ev.display = display;
+    ev.message_type = YkResourceAtom;
+    ev.format = 32;
 
 
-    if (
-        XQueryTree(
+    if (XQueryTree(
             display,
             root,
             &root_return,
@@ -2060,15 +1710,12 @@ void YkSendReloadEvent(
     {
         unsigned int i;
 
-
         for (
             i = 0;
             i < num_children;
             i++)
         {
-            ev.window =
-                children[i];
-
+            ev.window = children[i];
 
             XSendEvent(
                 display,
@@ -2079,15 +1726,9 @@ void YkSendReloadEvent(
             );
         }
 
-
         if (children)
-            XFree(
-                children
-            );
+            XFree(children);
     }
 
-
-    XFlush(
-        display
-    );
+    XFlush(display);
 }
