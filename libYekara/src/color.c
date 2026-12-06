@@ -4,7 +4,7 @@
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
 
-#include "color.h"
+#include "yk/color.h"
 
 /*
  * Decompose a visual channel mask into its bit shift and precision.
